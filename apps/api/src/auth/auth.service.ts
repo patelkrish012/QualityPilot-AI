@@ -238,7 +238,10 @@ export class AuthService {
     const clientSecret = process.env.GITHUB_CLIENT_SECRET;
 
     // 1. If an authorization code was received, exchange it with GitHub for an access_token
-    if (dto.code && clientId && clientSecret) {
+    if (dto.code) {
+      if (!clientId || !clientSecret) {
+        throw new BadRequestException('GitHub OAuth is not configured on the server (missing Client ID/Secret).');
+      }
       try {
         const tokenRes = await fetch('https://github.com/login/oauth/access_token', {
           method: 'POST',
@@ -255,9 +258,15 @@ export class AuthService {
         const tokenData = await tokenRes.json();
         if (tokenData.access_token) {
           accessToken = tokenData.access_token;
+        } else {
+          throw new UnauthorizedException(
+            tokenData.error_description || tokenData.error || 'GitHub OAuth code exchange failed.',
+          );
         }
       } catch (err: any) {
-        console.warn('[GitHub OAuth] Token exchange error:', err.message);
+        if (err instanceof UnauthorizedException || err instanceof BadRequestException) throw err;
+        this.logger.warn(`[GitHub OAuth] Token exchange error: ${err.message}`);
+        throw new UnauthorizedException('Failed to communicate with GitHub OAuth service.');
       }
     }
 
@@ -265,30 +274,45 @@ export class AuthService {
     let githubUser: any = null;
     let repositories: any[] = [];
 
-    if (accessToken) {
-      // Validate access token with GitHub
-      const userRes = await fetch('https://api.github.com/user', {
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          Accept: 'application/vnd.github+json',
-          'User-Agent': 'QualityPilot-AI-Platform',
-        },
-      });
+    if (accessToken && accessToken.trim()) {
+      const cleanToken = accessToken.trim();
+      const authHeaders = {
+        Authorization: `Bearer ${cleanToken}`,
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'QualityPilot-AI-Platform',
+      };
+
+      const userRes = await fetch('https://api.github.com/user', { headers: authHeaders });
 
       if (!userRes.ok) {
-        throw new UnauthorizedException('Invalid GitHub Personal Access Token. Please provide a valid GitHub token.');
+        throw new UnauthorizedException(
+          'Invalid or expired GitHub Personal Access Token. Generate a fresh token or leave Token empty to sign in with username.',
+        );
       }
 
       githubUser = await userRes.json();
 
+      // Fetch primary email if public profile email is hidden
+      if (!githubUser.email) {
+        try {
+          const emailsRes = await fetch('https://api.github.com/user/emails', { headers: authHeaders });
+          if (emailsRes.ok) {
+            const emailList = await emailsRes.json();
+            if (Array.isArray(emailList)) {
+              const primary = emailList.find((e: any) => e.primary && e.verified) || emailList.find((e: any) => e.verified);
+              if (primary?.email) {
+                githubUser.email = primary.email;
+              }
+            }
+          }
+        } catch {}
+      }
+
       // Fetch user's real public and private repositories
-      const reposRes = await fetch('https://api.github.com/user/repos?sort=updated&per_page=50&affiliation=owner,collaborator', {
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          Accept: 'application/vnd.github+json',
-          'User-Agent': 'QualityPilot-AI-Platform',
-        },
-      });
+      const reposRes = await fetch(
+        'https://api.github.com/user/repos?sort=updated&per_page=50&affiliation=owner,collaborator',
+        { headers: authHeaders },
+      );
 
       if (reposRes.ok) {
         const rawRepos = await reposRes.json();
@@ -306,43 +330,80 @@ export class AuthService {
         }
       }
     } else if (dto.username && dto.username.trim()) {
-      const cleanUser = dto.username.trim();
-      // Fetch public profile for the provided username
-      const userRes = await fetch(`https://api.github.com/users/${cleanUser}`, {
-        headers: {
-          Accept: 'application/vnd.github+json',
-          'User-Agent': 'QualityPilot-AI-Platform',
-        },
-      });
-
-      if (!userRes.ok) {
-        throw new BadRequestException(`GitHub user '@${cleanUser}' not found. Please enter a valid GitHub username.`);
+      const cleanUser = dto.username.trim().replace(/^@/, '');
+      const apiHeaders: Record<string, string> = {
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'QualityPilot-AI-Platform',
+      };
+      if (process.env.GITHUB_TOKEN?.trim()) {
+        apiHeaders.Authorization = `Bearer ${process.env.GITHUB_TOKEN.trim()}`;
       }
 
-      githubUser = await userRes.json();
+      const userRes = await fetch(`https://api.github.com/users/${encodeURIComponent(cleanUser)}`, { headers: apiHeaders });
 
-      // Fetch real public repositories for this user
-      const reposRes = await fetch(`https://api.github.com/users/${cleanUser}/repos?sort=updated&per_page=50`, {
-        headers: {
-          Accept: 'application/vnd.github+json',
-          'User-Agent': 'QualityPilot-AI-Platform',
-        },
-      });
+      if (userRes.ok) {
+        githubUser = await userRes.json();
 
-      if (reposRes.ok) {
-        const rawRepos = await reposRes.json();
-        if (Array.isArray(rawRepos)) {
-          repositories = rawRepos.map((r: any) => ({
-            id: r.id,
-            name: r.name,
-            fullName: r.full_name,
-            private: false,
-            htmlUrl: r.html_url,
-            description: r.description,
-            defaultBranch: r.default_branch || 'main',
-            updatedAt: r.updated_at,
-          }));
+        const reposRes = await fetch(
+          `https://api.github.com/users/${encodeURIComponent(cleanUser)}/repos?sort=updated&per_page=50`,
+          { headers: apiHeaders },
+        );
+        if (reposRes.ok) {
+          const rawRepos = await reposRes.json();
+          if (Array.isArray(rawRepos)) {
+            repositories = rawRepos.map((r: any) => ({
+              id: r.id,
+              name: r.name,
+              fullName: r.full_name,
+              private: false,
+              htmlUrl: r.html_url,
+              description: r.description,
+              defaultBranch: r.default_branch || 'main',
+              updatedAt: r.updated_at,
+            }));
+          }
         }
+      } else if (userRes.status === 404) {
+        throw new BadRequestException(`GitHub user '@${cleanUser}' not found. Please check your username.`);
+      } else {
+        // GitHub API unauthenticated IP rate limit (403/429) on shared cloud servers: verify via github.com web profile
+        this.logger.warn(`[GitHub Auth] api.github.com returned ${userRes.status} for @${cleanUser}; verifying via github.com web fallback.`);
+        const webRes = await fetch(`https://github.com/${encodeURIComponent(cleanUser)}?tab=repositories`, {
+          headers: { 'User-Agent': 'QualityPilot-AI-Platform' },
+        });
+        if (!webRes.ok) {
+          throw new BadRequestException(`GitHub user '@${cleanUser}' not found or unreachable (HTTP ${webRes.status}).`);
+        }
+        const html = await webRes.text();
+        const titleMatch = html.match(/<title>([^<(]+)\(?/i);
+        const displayName = titleMatch ? titleMatch[1].replace(/\s*Repositories.*$/i, '').trim() : cleanUser;
+        githubUser = {
+          login: cleanUser,
+          name: displayName || cleanUser,
+          avatar_url: `https://github.com/${cleanUser}.png`,
+          email: null,
+        };
+
+        const repoMatches = [...html.matchAll(new RegExp(`href="/${cleanUser}/([A-Za-z0-9._-]+)"[^>]*itemprop="name codeRepository"`, 'gi'))];
+        const seen = new Set<string>();
+        repositories = repoMatches
+          .map((m) => m[1])
+          .filter((name) => {
+            if (!name || seen.has(name)) return false;
+            seen.add(name);
+            return true;
+          })
+          .slice(0, 30)
+          .map((name, idx) => ({
+            id: idx + 1,
+            name,
+            fullName: `${cleanUser}/${name}`,
+            private: false,
+            htmlUrl: `https://github.com/${cleanUser}/${name}`,
+            description: 'Public repository',
+            defaultBranch: 'main',
+            updatedAt: new Date().toISOString(),
+          }));
       }
     } else {
       throw new BadRequestException('Please provide your GitHub username or token to connect your GitHub account.');

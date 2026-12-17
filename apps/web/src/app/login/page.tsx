@@ -20,6 +20,7 @@ export default function LoginPage() {
   const [showGithubModal, setShowGithubModal] = useState(false);
   const [githubUsername, setGithubUsername] = useState('');
   const [githubToken, setGithubToken] = useState('');
+  const [githubModalError, setGithubModalError] = useState<string | null>(null);
 
   // If already logged in, redirect to dashboard; otherwise pre-warm API & prefetch dashboard
   React.useEffect(() => {
@@ -34,6 +35,8 @@ export default function LoginPage() {
   }, [router]);
 
   const handleRedirectToGitHubOAuth = async () => {
+    setGithubModalError(null);
+    setError(null);
     try {
       const res = await fetch(API.auth.githubOauthUrl);
       const data = await res.json();
@@ -79,12 +82,13 @@ export default function LoginPage() {
   const handleGitHubAuth = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     setError(null);
+    setGithubModalError(null);
 
     const cleanUsername = githubUsername.trim();
     const cleanToken = githubToken.trim();
 
     if (!cleanUsername && !cleanToken) {
-      setError('Please enter your GitHub Username or Personal Access Token.');
+      setGithubModalError('Please enter your GitHub Username or Personal Access Token.');
       return;
     }
 
@@ -113,7 +117,9 @@ export default function LoginPage() {
       setSuccess(`Authenticated with GitHub as @${data.user.fullName}! Discovered ${data.repositories?.length || 0} real repositories. Redirecting...`);
       router.replace('/');
     } catch (err: any) {
-      setError(err.message || 'Could not connect to GitHub account.');
+      const msg = err.message || 'Could not connect to GitHub account.';
+      setGithubModalError(msg);
+      setError(msg);
     } finally {
       setGithubLoading(false);
     }
@@ -277,19 +283,26 @@ export default function LoginPage() {
               Enter your real GitHub username or Personal Access Token to authenticate and discover your repositories.
             </p>
 
+            {githubModalError && (
+              <div className="p-3 bg-red-950/50 border border-red-900/70 rounded-xl text-xs text-red-300 flex items-start gap-2">
+                <AlertCircle className="h-4 w-4 shrink-0 text-red-400 mt-0.5" />
+                <span>{githubModalError}</span>
+              </div>
+            )}
+
             <form onSubmit={handleGitHubAuth} className="space-y-4">
               <div>
                 <label className="block text-xs font-semibold text-neutral-300 mb-1">
-                  GitHub Username / Handle <span className="text-red-400">*</span>
+                  GitHub Username / Handle {!githubToken.trim() && <span className="text-red-400">*</span>}
                 </label>
                 <div className="relative">
                   <Github className="absolute left-3.5 top-3 h-4 w-4 text-neutral-500" />
                   <input
                     type="text"
-                    required
+                    required={!githubToken.trim()}
                     placeholder="e.g. torvalds or your-github-username"
                     value={githubUsername}
-                    onChange={(e) => setGithubUsername(e.target.value)}
+                    onChange={(e) => { setGithubUsername(e.target.value); setGithubModalError(null); }}
                     className="w-full pl-10 pr-4 py-2.5 bg-[#06110C] border border-[#2a2a2a] rounded-xl text-xs text-white placeholder-neutral-500 focus:outline-none focus:border-[#A31C18]"
                   />
                 </div>
