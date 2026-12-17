@@ -91,6 +91,60 @@ export class EmailService {
     }
   }
 
+  private async sendViaBrevo(params: {
+    to: string;
+    subject: string;
+    html: string;
+    attachments?: Array<{ filename: string; content: string }>;
+  }) {
+    const apiKey = process.env.BREVO_API_KEY;
+    if (!apiKey) return null;
+
+    const senderEmail = process.env.BREVO_SENDER_EMAIL || process.env.SMTP_USER || 'patelkrish2890@gmail.com';
+    const senderName = process.env.BREVO_SENDER_NAME || 'QualityPilot AI';
+
+    try {
+      const payload: any = {
+        sender: { name: senderName, email: senderEmail },
+        to: [{ email: params.to }],
+        subject: params.subject,
+        htmlContent: params.html,
+      };
+      if (params.attachments && params.attachments.length > 0) {
+        payload.attachment = params.attachments.map((a) => ({
+          name: a.filename,
+          content: a.content,
+        }));
+      }
+
+      const res = await fetch('https://api.brevo.com/v3/smtp/email', {
+        method: 'POST',
+        headers: {
+          accept: 'application/json',
+          'content-type': 'application/json',
+          'api-key': apiKey,
+        },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.messageId) {
+        this.logger.log(`[EmailService] Dispatched via Brevo HTTPS API (${data.messageId}) to ${params.to}`);
+        return {
+          success: true,
+          provider: 'BREVO',
+          messageId: data.messageId,
+          sentTo: params.to,
+          isForwarded: false,
+          previewUrl: null,
+        };
+      }
+      this.logger.warn(`[EmailService] Brevo API response for ${params.to}: ${JSON.stringify(data)}`);
+    } catch (err: any) {
+      this.logger.warn(`[EmailService] Brevo HTTP request failed: ${err.message}`);
+    }
+    return null;
+  }
+
   private async sendViaResend(params: {
     to: string;
     subject: string;
@@ -272,16 +326,36 @@ export class EmailService {
     `;
 
     const subject = `[QualityGate] ${releaseDecision}: ${reportTitle} (Score: ${qualityScore}/100) — PDF Attached`;
+    const htmlForHttp = htmlContent.replace(
+      'src="cid:qualitypilot-brand-logo"',
+      'src="https://qualitypilot-ai-app.vercel.app/brand/qualitypilot-logo.png"',
+    );
 
-    // 1. Prefer Resend HTTPS API (port 443 — works on Render Free Tier & all cloud hosts)
-    const resendAttachments = pdfAttachment
+    const apiAttachments = pdfAttachment
       ? [{ filename: 'QualityPilot-Release-Assurance-Report.pdf', content: pdfAttachment.toString('base64') }]
       : undefined;
+
+    // 1. Prefer Brevo HTTPS API (300/day free, sends directly to ANY user email without custom domain)
+    const brevoResult = await this.sendViaBrevo({
+      to,
+      subject,
+      html: htmlForHttp,
+      attachments: apiAttachments,
+    });
+    if (brevoResult) {
+      return {
+        ...brevoResult,
+        hasPdfAttachment: Boolean(pdfAttachment),
+        message: `Official quality report with PDF attachment dispatched via Brevo to ${to}`,
+      };
+    }
+
+    // 2. Fallback to Resend HTTPS API (port 443 — works on Render Free Tier)
     const resendResult = await this.sendViaResend({
       to,
       subject,
-      html: htmlContent,
-      attachments: resendAttachments,
+      html: htmlForHttp,
+      attachments: apiAttachments,
     });
     if (resendResult) {
       return {
@@ -356,7 +430,17 @@ export class EmailService {
   private async dispatchEmailDirect(options: { from: string; to: string; subject: string; html: string }) {
     const targetEmail = options.to.trim();
 
-    // 1. Prefer Resend HTTPS API (works on Render Free Tier over port 443)
+    // 1. Prefer Brevo HTTPS API (sends directly to ANY logged-in user email without custom domain)
+    const brevoResult = await this.sendViaBrevo({
+      to: targetEmail,
+      subject: options.subject,
+      html: options.html,
+    });
+    if (brevoResult) {
+      return brevoResult;
+    }
+
+    // 2. Fallback to Resend HTTPS API (works on Render Free Tier over port 443)
     const resendResult = await this.sendViaResend({
       to: targetEmail,
       subject: options.subject,
