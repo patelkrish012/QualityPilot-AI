@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import * as nodemailer from 'nodemailer';
 import * as path from 'path';
 import * as fs from 'fs';
+import { QUALITYPILOT_LOGO_DARK_BASE64 } from '../assets/brand-logo';
 
 export interface SendReportEmailOptions {
   to: string;
@@ -31,7 +32,7 @@ export class EmailService {
     const smtpPort = parseInt(process.env.SMTP_PORT || '587', 10);
     const smtpSecure = process.env.SMTP_SECURE === 'true';
 
-    // 1. If explicit SMTP credentials exist, create production SMTP transporter with healthy timeouts
+    // 1. If explicit SMTP credentials exist, create production SMTP transporter with fast timeouts
     if (smtpHost && smtpUser && smtpPass) {
       this.transporter = nodemailer.createTransport({
         host: smtpHost,
@@ -41,9 +42,9 @@ export class EmailService {
           user: smtpUser,
           pass: smtpPass,
         },
-        connectionTimeout: 15000,
-        greetingTimeout: 15000,
-        socketTimeout: 20000,
+        connectionTimeout: 4000,
+        greetingTimeout: 4000,
+        socketTimeout: 6000,
       });
       this.logger.log(`[EmailService] Configured production SMTP via ${smtpHost}:${smtpPort}`);
       return;
@@ -60,6 +61,7 @@ export class EmailService {
           user: testAccount.user,
           pass: testAccount.pass,
         },
+        connectionTimeout: 4000,
       });
       this.logger.log(`[EmailService] Configured Ethereal Test Account (${testAccount.user}) for preview`);
     } catch (err: any) {
@@ -68,6 +70,104 @@ export class EmailService {
         jsonTransport: true,
       });
     }
+  }
+
+  private getLogoBuffer(): Buffer | null {
+    const candidatePaths = [
+      path.resolve(process.cwd(), 'apps/web/public/brand/qualitypilot-logo.png'),
+      path.resolve(__dirname, '../../../../apps/web/public/brand/qualitypilot-logo.png'),
+      path.resolve(__dirname, '../../../web/public/brand/qualitypilot-logo.png'),
+    ];
+    const logoFilePath = candidatePaths.find((p) => fs.existsSync(p));
+    if (logoFilePath) {
+      try {
+        return fs.readFileSync(logoFilePath);
+      } catch {}
+    }
+    try {
+      return Buffer.from(QUALITYPILOT_LOGO_DARK_BASE64.replace(/^data:image\/\w+;base64,/, ''), 'base64');
+    } catch {
+      return null;
+    }
+  }
+
+  private async sendViaResend(params: {
+    to: string;
+    subject: string;
+    html: string;
+    attachments?: Array<{ filename: string; content: string }>;
+  }) {
+    const apiKey = process.env.RESEND_API_KEY;
+    if (!apiKey) return null;
+
+    const resendFrom = process.env.RESEND_FROM || 'QualityPilot AI <onboarding@resend.dev>';
+    const adminEmail = 'patelkrish2890@gmail.com';
+
+    const callResend = async (recipient: string, subject: string, html: string) => {
+      const res = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          from: resendFrom,
+          to: [recipient],
+          subject,
+          html,
+          attachments: params.attachments,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      return { ok: res.ok, data };
+    };
+
+    try {
+      const primary = await callResend(params.to, params.subject, params.html);
+      if (primary.ok && primary.data?.id) {
+        this.logger.log(`[EmailService] Dispatched via Resend HTTPS API (${primary.data.id}) to ${params.to}`);
+        return {
+          success: true,
+          provider: 'RESEND',
+          messageId: primary.data.id,
+          sentTo: params.to,
+          isForwarded: false,
+          previewUrl: null,
+        };
+      }
+
+      this.logger.warn(`[EmailService] Resend primary notice for ${params.to}: ${JSON.stringify(primary.data)}`);
+
+      if (params.to.toLowerCase() !== adminEmail.toLowerCase()) {
+        const fwd = await callResend(
+          adminEmail,
+          `[QualityPilot Forwarded for ${params.to}] ${params.subject}`,
+          params.html,
+        );
+        if (fwd.ok && fwd.data?.id) {
+          return {
+            success: true,
+            provider: 'RESEND',
+            messageId: fwd.data.id,
+            sentTo: adminEmail,
+            intendedFor: params.to,
+            isForwarded: true,
+            previewUrl: null,
+          };
+        }
+      }
+    } catch (err: any) {
+      this.logger.warn(`[EmailService] Resend HTTP request failed: ${err.message}`);
+    }
+    return null;
+  }
+
+  private async sendWithTimeout(mailOptions: nodemailer.SendMailOptions, timeoutMs = 6000): Promise<any> {
+    if (!this.transporter) await this.initTransporter();
+    return Promise.race([
+      this.transporter!.sendMail(mailOptions),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`SMTP timed out after ${timeoutMs}ms`)), timeoutMs)),
+    ]);
   }
 
   async sendReportEmail(options: SendReportEmailOptions) {
@@ -91,13 +191,8 @@ export class EmailService {
     const isApproved = releaseDecision.includes('APPROVED');
     const badgeColor = isApproved ? '#10b981' : '#A31C18';
 
-    // Locate brand logo for inline email embedding
-    const candidatePaths = [
-      path.resolve(process.cwd(), 'apps/web/public/brand/qualitypilot-logo.png'),
-      path.resolve(__dirname, '../../../../apps/web/public/brand/qualitypilot-logo.png'),
-      path.resolve(__dirname, '../../../web/public/brand/qualitypilot-logo.png'),
-    ];
-    const logoFilePath = candidatePaths.find((p) => fs.existsSync(p));
+    // Locate brand logo buffer for inline email embedding
+    const logoBuf = this.getLogoBuffer();
 
     const htmlContent = `
       <!DOCTYPE html>
@@ -128,7 +223,7 @@ export class EmailService {
           <div class="container">
             <div class="header">
               ${
-                logoFilePath
+                logoBuf
                   ? `<img src="cid:qualitypilot-brand-logo" alt="QualityPilot AI Logo" style="height: 48px; width: auto; max-width: 220px; object-fit: contain; margin-bottom: 8px; display: inline-block;" />`
                   : `<div style="font-size: 28px;">🛡️</div><div class="title">QualityPilot AI</div>`
               }
@@ -176,7 +271,29 @@ export class EmailService {
       </html>
     `;
 
-    // Construct MIME attachments (PDF Report + optional inline logo)
+    const subject = `[QualityGate] ${releaseDecision}: ${reportTitle} (Score: ${qualityScore}/100) — PDF Attached`;
+
+    // 1. Prefer Resend HTTPS API (port 443 — works on Render Free Tier & all cloud hosts)
+    const resendAttachments = pdfAttachment
+      ? [{ filename: 'QualityPilot-Release-Assurance-Report.pdf', content: pdfAttachment.toString('base64') }]
+      : undefined;
+    const resendResult = await this.sendViaResend({
+      to,
+      subject,
+      html: htmlContent,
+      attachments: resendAttachments,
+    });
+    if (resendResult) {
+      return {
+        ...resendResult,
+        hasPdfAttachment: Boolean(pdfAttachment),
+        message: resendResult.isForwarded
+          ? `Resend sandbox restriction: PDF Report dispatched to verified account (${resendResult.sentTo}) for recipient ${to}.`
+          : `Official quality report with PDF attachment dispatched via Resend to ${to}`,
+      };
+    }
+
+    // 2. Try SMTP / Ethereal once with bounded timeout (works locally & on non-blocked hosts)
     const emailAttachments: any[] = [];
     if (pdfAttachment) {
       emailAttachments.push({
@@ -185,10 +302,10 @@ export class EmailService {
         contentType: 'application/pdf',
       });
     }
-    if (logoFilePath) {
+    if (logoBuf) {
       emailAttachments.push({
         filename: 'qualitypilot-logo.png',
-        path: logoFilePath,
+        content: logoBuf,
         cid: 'qualitypilot-brand-logo',
       });
     }
@@ -196,262 +313,80 @@ export class EmailService {
     const mailOptions: nodemailer.SendMailOptions = {
       from: fromAddress,
       to,
-      subject: `[QualityGate] ${releaseDecision}: ${reportTitle} (Score: ${qualityScore}/100) — PDF Attached`,
+      subject,
       html: htmlContent,
       attachments: emailAttachments.length > 0 ? emailAttachments : undefined,
     };
 
-    // 1. If production SMTP credentials exist (e.g. Gmail App Password), dispatch directly via SMTP
-    if (process.env.SMTP_USER && process.env.SMTP_PASS && this.transporter) {
-      try {
-        const info = await this.transporter.sendMail(mailOptions);
-        this.logger.log(`[EmailService] Report with PDF attachment dispatched directly via SMTP to ${to}. MessageId: ${info.messageId}`);
-        return {
-          success: true,
-          provider: 'GMAIL_SMTP',
-          messageId: info.messageId,
-          sentTo: to,
-          isForwarded: false,
-          hasPdfAttachment: Boolean(pdfAttachment),
-          previewUrl: null,
-          message: `Official quality report with PDF attachment dispatched directly to ${to} via Gmail SMTP`,
-        };
-      } catch (smtpErr: any) {
-        this.logger.warn(`[EmailService] SMTP direct dispatch failed: ${smtpErr.message}. Trying Resend fallback.`);
+    try {
+      const info = await this.sendWithTimeout(mailOptions, 5000);
+      const previewUrl = nodemailer.getTestMessageUrl(info);
+      if (previewUrl) {
+        this.logger.log(`[EmailService] Ethereal live preview URL: ${previewUrl}`);
+      } else {
+        this.logger.log(`[EmailService] Report with PDF dispatched via SMTP to ${to}. MessageId: ${info.messageId}`);
       }
+      return {
+        success: true,
+        provider: previewUrl ? 'ETHEREAL_PREVIEW' : 'GMAIL_SMTP',
+        messageId: info.messageId,
+        sentTo: to,
+        isForwarded: false,
+        hasPdfAttachment: Boolean(pdfAttachment),
+        previewUrl: previewUrl || null,
+        message: previewUrl
+          ? `Report email dispatched! View live rendered preview at: ${previewUrl}`
+          : `Official quality report with PDF attachment dispatched directly to ${to} via SMTP`,
+      };
+    } catch (err: any) {
+      this.logger.warn(`[EmailService] Email delivery blocked/timed out: ${err.message}`);
+      return {
+        success: false,
+        provider: 'SMTP_BLOCKED',
+        messageId: null,
+        sentTo: to,
+        hasPdfAttachment: Boolean(pdfAttachment),
+        previewUrl: null,
+        message:
+          'Cloud host blocks SMTP port 465/587 on Free Tier. Add free RESEND_API_KEY in Render Environment to send real emails over HTTPS!',
+      };
     }
-
-    // 2. Fallback to Resend if RESEND_API_KEY is configured
-    if (process.env.RESEND_API_KEY) {
-      try {
-        const resendFrom = process.env.RESEND_FROM || 'QualityPilot AI <onboarding@resend.dev>';
-        const adminEmail = 'patelkrish2890@gmail.com';
-        
-        const attachmentsPayload = pdfAttachment
-          ? [
-              {
-                filename: 'QualityPilot-Release-Assurance-Report.pdf',
-                content: pdfAttachment.toString('base64'),
-              },
-            ]
-          : undefined;
-
-        const resendRes = await fetch('https://api.resend.com/emails', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
-          },
-          body: JSON.stringify({
-            from: resendFrom,
-            to: [to],
-            subject: mailOptions.subject,
-            html: htmlContent,
-            attachments: attachmentsPayload,
-          }),
-        });
-        const resendData = await resendRes.json();
-        if (resendRes.ok && resendData.id) {
-          this.logger.log(`[EmailService] Dispatched via Resend API: ${resendData.id} with PDF attachment`);
-          return {
-            success: true,
-            provider: 'RESEND',
-            messageId: resendData.id,
-            sentTo: to,
-            isForwarded: false,
-            hasPdfAttachment: Boolean(pdfAttachment),
-            previewUrl: null,
-            message: `Official quality report with PDF attachment dispatched via Resend to ${to}`,
-          };
-        } else {
-          this.logger.warn(`[EmailService] Resend API report notice for ${to}: ${JSON.stringify(resendData)}.`);
-          // If Resend failed (e.g. 403 unverified domain) and recipient is not admin, forward to verified admin inbox with PDF attached
-          if (to.toLowerCase() !== adminEmail.toLowerCase()) {
-            this.logger.log(`[EmailService] Forwarding report with PDF attachment to verified inbox ${adminEmail} via Resend...`);
-            const fallbackRes = await fetch('https://api.resend.com/emails', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
-              },
-              body: JSON.stringify({
-                from: resendFrom,
-                to: [adminEmail],
-                subject: `[QualityPilot Report Attached for ${to}] ${mailOptions.subject}`,
-                html: htmlContent,
-                attachments: attachmentsPayload,
-              }),
-            });
-            const fallbackData = await fallbackRes.json();
-            if (fallbackRes.ok && fallbackData.id) {
-              return {
-                success: true,
-                provider: 'RESEND',
-                messageId: fallbackData.id,
-                sentTo: adminEmail,
-                intendedFor: to,
-                isForwarded: true,
-                hasPdfAttachment: Boolean(pdfAttachment),
-                previewUrl: null,
-                message: `Resend sandbox restriction: PDF Report dispatched to verified account (${adminEmail}) for recipient ${to}.`,
-              };
-            }
-          }
-        }
-      } catch (err: any) {
-        this.logger.warn(`[EmailService] Resend dispatch failed: ${err.message}. Falling back to SMTP.`);
-      }
-    }
-
-    // 3. Fallback to Ethereal Preview
-    const info = await this.transporter!.sendMail(mailOptions);
-    const previewUrl = nodemailer.getTestMessageUrl(info);
-
-    this.logger.log(`[EmailService] Email dispatched to ${to}. MessageId: ${info.messageId}`);
-    if (previewUrl) {
-      this.logger.log(`[EmailService] Ethereal live preview URL: ${previewUrl}`);
-    }
-
-    return {
-      success: true,
-      provider: previewUrl ? 'ETHEREAL_PREVIEW' : 'SMTP',
-      messageId: info.messageId,
-      sentTo: to,
-      previewUrl: previewUrl || null,
-      message: previewUrl
-        ? `Report email dispatched! View live rendered preview at: ${previewUrl}`
-        : `Report email sent successfully to ${to} via SMTP.`,
-    };
   }
 
   private async dispatchEmailDirect(options: { from: string; to: string; subject: string; html: string }) {
-    if (!this.transporter) await this.initTransporter();
-
     const targetEmail = options.to.trim();
-    const adminEmail = 'patelkrish2890@gmail.com';
 
-    // 1. If production SMTP credentials exist (e.g. Gmail App Password), dispatch directly to ANY recipient
-    if (process.env.SMTP_USER && process.env.SMTP_PASS && this.transporter) {
-      try {
-        const info = await this.transporter.sendMail({
+    // 1. Prefer Resend HTTPS API (works on Render Free Tier over port 443)
+    const resendResult = await this.sendViaResend({
+      to: targetEmail,
+      subject: options.subject,
+      html: options.html,
+    });
+    if (resendResult) {
+      return resendResult;
+    }
+
+    // 2. Fallback to SMTP / Ethereal once with bounded timeout (no duplicate retry)
+    try {
+      const info = await this.sendWithTimeout(
+        {
           from: options.from,
           to: targetEmail,
           subject: options.subject,
           html: options.html,
-        });
-        this.logger.log(`[EmailService] Security notice dispatched via Gmail SMTP to ${targetEmail} (id: ${info.messageId})`);
-        return {
-          success: true,
-          provider: 'GMAIL_SMTP',
-          messageId: info.messageId,
-          sentTo: targetEmail,
-          isForwarded: false,
-          previewUrl: null,
-          message: `Security notification delivered directly to ${targetEmail} via Gmail SMTP`,
-        };
-      } catch (smtpErr: any) {
-        this.logger.warn(`[EmailService] SMTP direct dispatch failed: ${smtpErr.message}. Trying Resend fallback.`);
-      }
-    }
-
-    // 2. Fallback to Resend if RESEND_API_KEY is configured
-    if (process.env.RESEND_API_KEY) {
-      try {
-        const resendFrom = process.env.RESEND_FROM || 'QualityPilot AI <onboarding@resend.dev>';
-        
-        // Attempt direct delivery to the specified recipient
-        const resendRes = await fetch('https://api.resend.com/emails', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
-          },
-          body: JSON.stringify({
-            from: resendFrom,
-            to: [targetEmail],
-            subject: options.subject,
-            html: options.html,
-          }),
-        });
-
-        const resendData = await resendRes.json();
-        if (resendRes.ok && resendData.id) {
-          this.logger.log(`[EmailService] Dispatched security notice via Resend: ${resendData.id} to ${targetEmail}`);
-          return { success: true, provider: 'RESEND', messageId: resendData.id, previewUrl: null };
-        }
-
-        this.logger.warn(`[EmailService] Resend API notice: ${JSON.stringify(resendData)}`);
-
-        // If Resend failed (e.g. sandbox 403 on unverified domain) and recipient is not admin:
-        // Forward notification to the verified admin inbox (patelkrish2890@gmail.com) so phone inbox gets the alert!
-        if (targetEmail.toLowerCase() !== adminEmail.toLowerCase()) {
-          this.logger.log(`[EmailService] Forwarding security notice for ${targetEmail} to verified inbox ${adminEmail} via Resend...`);
-          const fwdRes = await fetch('https://api.resend.com/emails', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
-            },
-            body: JSON.stringify({
-              from: resendFrom,
-              to: [adminEmail],
-              subject: `[QualityPilot Security Alert] Account Session for ${targetEmail}`,
-              html: `
-                <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #06110C; color: #f8fafc; padding: 24px; border-radius: 12px; border: 1px solid #2a2a2a; max-width: 580px; margin: 0 auto;">
-                  <div style="margin-bottom: 16px;">
-                    <span style="font-size: 26px;">🛡️</span>
-                    <h2 style="color: #ffffff; font-size: 18px; margin: 6px 0 0 0;">QualityPilot Security Notification</h2>
-                  </div>
-                  <div style="background: #171717; border: 1px solid #2a2a2a; border-left: 4px solid #A31C18; padding: 12px 16px; border-radius: 8px; margin-bottom: 20px;">
-                    <div style="color: #F87171; font-weight: bold; font-size: 13px; margin-bottom: 4px;">Account Session Alert</div>
-                    <div style="color: #cbd5e1; font-size: 12px; line-height: 1.5;">
-                      A sign-in or registration activity was logged for: <strong>${targetEmail}</strong>.<br/>
-                      Forwarded to verified account owner inbox <strong>${adminEmail}</strong> via Resend Gateway.
-                    </div>
-                  </div>
-                  <div>
-                    ${options.html}
-                  </div>
-                </div>
-              `,
-            }),
-          });
-
-          const fwdData = await fwdRes.json();
-          if (fwdRes.ok && fwdData.id) {
-            this.logger.log(`[EmailService] Forwarded security notice to ${adminEmail} successfully (id: ${fwdData.id})`);
-            return {
-              success: true,
-              provider: 'RESEND',
-              messageId: fwdData.id,
-              previewUrl: null,
-              forwardedTo: adminEmail,
-            };
-          }
-        }
-      } catch (err: any) {
-        this.logger.warn(`[EmailService] Resend direct dispatch failed: ${err.message}. Falling back.`);
-      }
-    }
-
-    // 2. Fallback to Nodemailer (SMTP / Ethereal) with safety timeout
-    try {
-      if (!this.transporter) return { success: false, provider: 'NONE', messageId: null, previewUrl: null };
-      
-      const sendPromise = this.transporter.sendMail(options);
-      const timeoutPromise = new Promise<never>((_, reject) => 
-        setTimeout(() => reject(new Error('SMTP send timed out after 25s')), 25000)
+        },
+        5000,
       );
-
-      const info: any = await Promise.race([sendPromise, timeoutPromise]);
       const previewUrl = nodemailer.getTestMessageUrl(info);
       if (previewUrl) {
         this.logger.log(`[EmailService] Security Notice Preview: ${previewUrl}`);
       }
       return {
         success: true,
-        provider: previewUrl ? 'ETHEREAL_PREVIEW' : 'SMTP',
+        provider: previewUrl ? 'ETHEREAL_PREVIEW' : 'GMAIL_SMTP',
         messageId: info.messageId,
+        sentTo: targetEmail,
+        isForwarded: false,
         previewUrl: previewUrl || null,
       };
     } catch (err: any) {
