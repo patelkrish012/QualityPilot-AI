@@ -817,16 +817,6 @@ export default function HomePage() {
           </div>
 
           <div className="flex items-center gap-2 sm:gap-3 shrink-0">
-            <a
-              href={`${process.env.NEXT_PUBLIC_API_URL || 'https://qualitypilot-ai.onrender.com'}/api/docs`}
-              target="_blank"
-              rel="noreferrer"
-              className="hidden sm:flex text-xs text-neutral-400 hover:text-[#F87171] border border-[#2a2a2a] hover:border-[#A31C18]/40 px-3 py-1.5 rounded-lg transition items-center gap-1.5"
-            >
-              <span>Swagger API</span>
-              <ExternalLink className="h-3 w-3" />
-            </a>
-
             {currentUser ? (
               <button
                 onClick={() => setShowProfileModal(true)}

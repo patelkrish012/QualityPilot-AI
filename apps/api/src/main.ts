@@ -28,22 +28,26 @@ async function bootstrap() {
     }),
   );
 
-  // Swagger OpenAPI 3.0 Documentation Setup
-  const config = new DocumentBuilder()
-    .setTitle('QualityPilot AI API')
-    .setDescription(
-      'REST API for QualityPilot AI — From Requirement to Release: AI-Powered Software Quality Engineering and Release Assurance.',
-    )
-    .setVersion('1.0')
-    .addBearerAuth()
-    .build();
+  // Expose Swagger OpenAPI docs only in non-production environments
+  if (process.env.NODE_ENV !== 'production') {
+    const config = new DocumentBuilder()
+      .setTitle('QualityPilot AI API')
+      .setDescription(
+        'REST API for QualityPilot AI — From Requirement to Release: AI-Powered Software Quality Engineering and Release Assurance.',
+      )
+      .setVersion('1.0')
+      .addBearerAuth()
+      .build();
 
-  const document = SwaggerModule.createDocument(app, config);
-  SwaggerModule.setup('api/docs', app, document);
+    const document = SwaggerModule.createDocument(app, config);
+    SwaggerModule.setup('api/docs', app, document);
+  }
 
   const port = process.env.PORT || 4000;
   await app.listen(port);
   console.log(`[QualityPilot AI] API Gateway running on: http://localhost:${port}/api/v1`);
-  console.log(`[QualityPilot AI] Swagger Documentation on: http://localhost:${port}/api/docs`);
+  if (process.env.NODE_ENV !== 'production') {
+    console.log(`[QualityPilot AI] Swagger Documentation on: http://localhost:${port}/api/docs`);
+  }
 }
 bootstrap();
