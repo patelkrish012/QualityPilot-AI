@@ -16,6 +16,7 @@ export const API_BASE =
     : 'https://qualitypilot-ai.onrender.com');
 
 export const API = {
+  health: `${API_BASE}/api/v1/health`,
   auth: {
     login:         `${API_BASE}/api/v1/auth/login`,
     register:      `${API_BASE}/api/v1/auth/register`,

@@ -210,24 +210,19 @@ export default function HomePage() {
     if (preview) {
       setEmailPreviewUrl(preview);
     }
+
+    // Prefetch login route for instant logout & keep backend warm every 10 min
+    router.prefetch('/login');
+    const keepAlive = setInterval(() => {
+      fetch(API.health).catch(() => {});
+    }, 10 * 60 * 1000);
+    return () => clearInterval(keepAlive);
   }, [router]);
 
-  const handleLogout = async () => {
+  const handleLogout = () => {
     const emailToLogout = currentUser?.email;
-    if (emailToLogout) {
-      try {
-        const res = await fetch(API.auth.logout, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email: emailToLogout }),
-        });
-        const data = await res.json();
-        if (data?.emailResult?.previewUrl) {
-          setEmailPreviewUrl(data.emailResult.previewUrl);
-        }
-      } catch (e) {}
-    }
 
+    // 1. Instantly clear session and redirect with 0ms delay
     localStorage.removeItem('qp_token');
     localStorage.removeItem('qp_user');
     localStorage.removeItem('qp_github_repos');
@@ -235,6 +230,15 @@ export default function HomePage() {
     setGithubRepos([]);
     setShowProfileModal(false);
     router.replace('/login');
+
+    // 2. Fire backend logout and security email in background (non-blocking)
+    if (emailToLogout) {
+      fetch(API.auth.logout, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: emailToLogout }),
+      }).catch(() => {});
+    }
   };
 
   const handleUpdateProfile = async (e: React.FormEvent) => {

@@ -29,6 +29,9 @@ export class AuthService {
     }
 
     try {
+      if (!this.prisma.isConnected) {
+        throw new Error('Database offline — using fast persistent store');
+      }
       const existing = await this.prisma.user.findUnique({
         where: { email: dto.email },
       });
@@ -36,7 +39,7 @@ export class AuthService {
         throw new BadRequestException('An account with this email already exists. Please sign in.');
       }
 
-      const passwordHash = await bcrypt.hash(dto.password, 10);
+      const passwordHash = await bcrypt.hash(dto.password, 8);
       const slug = orgName.toLowerCase().replace(/[^a-z0-9]/g, '-') + '-' + Math.floor(Math.random() * 1000);
 
       const txResult = await this.prisma.$transaction(async (tx) => {
@@ -105,7 +108,7 @@ export class AuthService {
       }
       this.logger.warn(`Prisma DB register bypass: ${dbErr.message}. Registering in persistent file store.`);
       
-      const passwordHash = await bcrypt.hash(dto.password, 10);
+      const passwordHash = await bcrypt.hash(dto.password, 8);
       const userRecord = this.workspaceService.registerUser(
         dto.email,
         dto.fullName || dto.email.split('@')[0],
@@ -138,45 +141,47 @@ export class AuthService {
   }
 
   async login(dto: UserLoginDTO) {
-    try {
-      const user = await this.prisma.user.findUnique({
-        where: { email: dto.email },
-        include: { memberships: { include: { organization: true } } },
-      });
-
-      if (user) {
-        const isValid = await bcrypt.compare(dto.password, user.passwordHash);
-        if (!isValid) {
-          throw new UnauthorizedException('Invalid email or password.');
-        }
-
-        const primaryMembership = user.memberships[0];
-        const token = this.jwtService.sign({
-          sub: user.id,
-          email: user.email,
-          organizationId: primaryMembership?.organizationId,
-          role: primaryMembership?.role || OrgRole.MEMBER,
+    if (this.prisma.isConnected) {
+      try {
+        const user = await this.prisma.user.findUnique({
+          where: { email: dto.email },
+          include: { memberships: { include: { organization: true } } },
         });
 
-        const userRecord = this.workspaceService.getOrCreateUser(user.email, user.fullName, 'email');
-        this.workspaceService.recordLogin(user.email);
+        if (user) {
+          const isValid = await bcrypt.compare(dto.password, user.passwordHash);
+          if (!isValid) {
+            throw new UnauthorizedException('Invalid email or password.');
+          }
 
-        // Asynchronously dispatch email in background (non-blocking)
-        this.emailService
-          .sendLoginNotificationEmail(user.email, userRecord.profile.fullName, 'Email / Password')
-          .catch((e: any) => this.logger.warn(`Login email error: ${e.message}`));
+          const primaryMembership = user.memberships[0];
+          const token = this.jwtService.sign({
+            sub: user.id,
+            email: user.email,
+            organizationId: primaryMembership?.organizationId,
+            role: primaryMembership?.role || OrgRole.MEMBER,
+          });
 
-        return {
-          user: userRecord.profile,
-          organizations: user.memberships.map((m) => m.organization),
-          token,
-          emailNotification: { success: true, provider: 'SMTP' },
-          workspace: userRecord.workspace,
-          history: userRecord.history,
-        };
+          const userRecord = this.workspaceService.getOrCreateUser(user.email, user.fullName, 'email');
+          this.workspaceService.recordLogin(user.email);
+
+          // Asynchronously dispatch email in background (non-blocking)
+          this.emailService
+            .sendLoginNotificationEmail(user.email, userRecord.profile.fullName, 'Email / Password')
+            .catch((e: any) => this.logger.warn(`Login email error: ${e.message}`));
+
+          return {
+            user: userRecord.profile,
+            organizations: user.memberships.map((m) => m.organization),
+            token,
+            emailNotification: { success: true, provider: 'SMTP' },
+            workspace: userRecord.workspace,
+            history: userRecord.history,
+          };
+        }
+      } catch (e: any) {
+        if (e instanceof UnauthorizedException) throw e;
       }
-    } catch (e: any) {
-      if (e instanceof UnauthorizedException) throw e;
     }
 
     // Check persistent file workspace store

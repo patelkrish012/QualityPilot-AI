@@ -3,12 +3,19 @@ import { PrismaClient } from '@prisma/client';
 
 @Injectable()
 export class PrismaService extends PrismaClient implements OnModuleInit, OnModuleDestroy {
+  public isConnected = false;
+
   async onModuleInit() {
     try {
-      await this.$connect();
+      await Promise.race([
+        this.$connect(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('DB connect timeout')), 4000)),
+      ]);
+      this.isConnected = true;
       console.log('[Prisma] Database connected successfully.');
     } catch (err: any) {
-      console.warn('[Prisma] Local PostgreSQL database not reached. Running in offline/mock repository mode.');
+      this.isConnected = false;
+      console.warn('[Prisma] PostgreSQL database not reached within 4s. Running in fast workspace store mode.');
     }
   }
 

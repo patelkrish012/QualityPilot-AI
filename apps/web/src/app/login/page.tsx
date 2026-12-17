@@ -21,13 +21,16 @@ export default function LoginPage() {
   const [githubUsername, setGithubUsername] = useState('');
   const [githubToken, setGithubToken] = useState('');
 
-  // If already logged in, redirect to dashboard
+  // If already logged in, redirect to dashboard; otherwise pre-warm API & prefetch dashboard
   React.useEffect(() => {
     const storedUser = localStorage.getItem('qp_user');
     const storedToken = localStorage.getItem('qp_token');
     if (storedUser && storedToken) {
       router.replace('/');
+      return;
     }
+    router.prefetch('/');
+    fetch(API.health).catch(() => {});
   }, [router]);
 
   const handleRedirectToGitHubOAuth = async () => {
@@ -64,8 +67,8 @@ export default function LoginPage() {
       if (data.emailNotification?.previewUrl) {
         localStorage.setItem('qp_email_preview_url', data.emailNotification.previewUrl);
       }
-      setSuccess('Logged in successfully! Security login email dispatched. Redirecting...');
-      setTimeout(() => router.push('/'), 1000);
+      setSuccess('Logged in successfully! Redirecting...');
+      router.replace('/');
     } catch (err: any) {
       setError(err.message || 'Login failed. Please check your credentials.');
     } finally {
@@ -108,7 +111,7 @@ export default function LoginPage() {
 
       setShowGithubModal(false);
       setSuccess(`Authenticated with GitHub as @${data.user.fullName}! Discovered ${data.repositories?.length || 0} real repositories. Redirecting...`);
-      setTimeout(() => router.push('/'), 1200);
+      router.replace('/');
     } catch (err: any) {
       setError(err.message || 'Could not connect to GitHub account.');
     } finally {
