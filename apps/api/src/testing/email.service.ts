@@ -97,16 +97,19 @@ export class EmailService {
     html: string;
     attachments?: Array<{ filename: string; content: string }>;
   }) {
-    const apiKey = process.env.BREVO_API_KEY;
+    const apiKey = process.env.BREVO_API_KEY?.trim();
     if (!apiKey) return null;
 
-    const senderEmail = process.env.BREVO_SENDER_EMAIL || process.env.SMTP_USER || 'patelkrish2890@gmail.com';
-    const senderName = process.env.BREVO_SENDER_NAME || 'QualityPilot AI';
+    const rawSender = (process.env.BREVO_SENDER_EMAIL || '').trim();
+    const emailMatch = rawSender.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
+    const senderEmail = emailMatch ? emailMatch[0] : 'patelkrish2890@gmail.com';
+    const senderName = (process.env.BREVO_SENDER_NAME || 'QualityPilot AI').trim();
 
     try {
+      const recipientEmail = params.to.trim();
       const payload: any = {
         sender: { name: senderName, email: senderEmail },
-        to: [{ email: params.to }],
+        to: [{ email: recipientEmail }],
         subject: params.subject,
         htmlContent: params.html,
       };
@@ -128,17 +131,17 @@ export class EmailService {
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok && data?.messageId) {
-        this.logger.log(`[EmailService] Dispatched via Brevo HTTPS API (${data.messageId}) to ${params.to}`);
+        this.logger.log(`[EmailService] Dispatched via Brevo HTTPS API (${data.messageId}) to ${recipientEmail}`);
         return {
           success: true,
           provider: 'BREVO',
           messageId: data.messageId,
-          sentTo: params.to,
+          sentTo: recipientEmail,
           isForwarded: false,
           previewUrl: null,
         };
       }
-      this.logger.warn(`[EmailService] Brevo API response for ${params.to}: ${JSON.stringify(data)}`);
+      this.logger.warn(`[EmailService] Brevo API response (sender=${senderEmail}) for ${recipientEmail}: ${JSON.stringify(data)}`);
     } catch (err: any) {
       this.logger.warn(`[EmailService] Brevo HTTP request failed: ${err.message}`);
     }
